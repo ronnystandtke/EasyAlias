@@ -1,175 +1,113 @@
 # -*- coding: utf-8 -*-
 import FreeCAD
+import FreeCADGui as Gui
 import re
 from PySide import QtGui
 
-"""
-EasyAlias.FCMacro.py
+__title__ = "EasyAlias (column-safe fix v2)"
+__author__ = "TheMarkster + real fix"
 
-This macro can be used to easily create aliases based on the contents of selected spreadsheet
-cells in the previous column. As an example, suppose you wish to have the following:
-
-A1: content = 'radius', B1: content = '5', alias = 'radius'
-A2: content = 'height', B1: content = '15', alias = 'height'
-
-The traditional way to set this up would be:
-Select A1
-Enter radius
-Select B1
-Enter 5
-Right-click B1
-Select properties
-Select Alias
-Enter radius
-click OK
-Select A2
-Enter height
-Select B2
-Enter 15
-Right-click B2
-Select Properties
-Select Alias
-Enter height
-Click OK
-
-Using this macro, the work flow becomes:
-Select A1
-Enter radius
-Select B1
-Enter 5
-Select A2
-Enter height
-Select B2
-Enter 15
-Select A1 through A2
-Run the EasyAlias macro
-Done
-
-"""
-
-__title__ = "EasyAlias"
-__author__ = "TheMarkster"
-__url__ = "https://wiki.freecadweb.org/Macro_EasyAlias"
-__Wiki__ = "https://wiki.freecadweb.org/Macro_EasyAlias"
-__date__ = "2022.07.31" #year.month.date
-__version__ = __date__
-
-CELL_ADDR_RE = re.compile(r"([A-Za-z]+)([1-9]\d*)")
-CUSTOM_ALIAS_RE = re.compile(r".*\((.*)\)")
+CELL_ADDR_RE = re.compile(r"^([A-Za-z]+)([1-9]\d*)$")
 MAGIC_NUMBER = 64
-REPLACEMENTS = {
-    " ": "_",
-    ".": "_",
-    "ä": "ae",
-    "ö": "oe",
-    "ü": "ue",
-    "Ä": "Ae",
-    "Ö": "Oe",
-    "Ü": "Ue",
-    "ß": "ss"
-}
+VALID_ALIAS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
 def getSpreadsheets():
-    """
-    Returns a set of selected spreadsheets in the active document or None if none is selected.
-    :returns: a set of selected spreadsheets in the active document or None if none is selected
-    :rtype: set
-    """
+    sheets = set()
+    for obj in Gui.Selection.getSelection():
+        if obj.TypeId == "Spreadsheet::Sheet":
+            sheets.add(obj)
+        elif obj.TypeId == "App::Link" and obj.LinkedObject:
+            if obj.LinkedObject.TypeId == "Spreadsheet::Sheet":
+                sheets.add(obj.LinkedObject)
+    return sheets
 
-    spreadsheets = set()
-    for selectedObject in Gui.Selection.getSelection():
-        if selectedObject.TypeId == 'Spreadsheet::Sheet':
-            spreadsheets.add(selectedObject)
-        elif selectedObject.TypeId == "App::Link":
-            linkedObject = selectedObject.LinkedObject
-            if linkedObject.TypeId == 'Spreadsheet::Sheet':
-                spreadsheets.add(linkedObject)
-    return spreadsheets
+def a1_to_rowcol(label):
+    m = CELL_ADDR_RE.match(label)
+    if not m:
+        raise ValueError(f"Invalid cell address: {label}")
 
-# The original implementatin of a1_to_rowcol and rowcol_to_a1 can be found here:
-# https://github.com/burnash/gspread/blob/master/gspread/utils.py
+    row = int(m.group(2))
+    col_label = m.group(1).upper()
 
-def a1_to_rowcol(label:str):
-    """Translates a cell's address in A1 notation to a tuple of integers.
-    :param str label: A cell label in A1 notation, e.g. 'B1'. Letter case is ignored.
-    :returns: a tuple containing `row` and `column` numbers. Both indexed from 1 (one).
-    :rtype: tuple
-    Example:
-    >>> a1_to_rowcol('A1')
-    (1, 1)
-    """
+    col = 0
+    for i, c in enumerate(reversed(col_label)):
+        col += (ord(c) - MAGIC_NUMBER) * (26 ** i)
 
-    match = CELL_ADDR_RE.match(label)
+    return row, col
 
-    row = int(match.group(2))
+def rowcol_to_a1(row, col):
+    if col < 1:
+        raise ValueError("Column index < 1")
 
-    column_label = match.group(1).upper()
-    column = 0
-    for i, c in enumerate(reversed(column_label)):
-        column += (ord(c) - MAGIC_NUMBER) * (26**i)
-
-    return (row, column)
-
-def rowcol_to_a1(row:int, column:int):
-    """Translates a row and column cell address to A1 notation.
-    :param row: The row of the cell to be converted. Rows start at index 1.
-    :type row: int, str
-    :param col: The column of the cell to be converted. Columns start at index 1.
-    :type row: int, str
-    :returns: a string containing the cell's coordinates in A1 notation.
-    Example:
-    >>> rowcol_to_a1(1, 1)
-    A1
-    """
-
-    row = int(row)
-
-    column = int(column)
-    dividend = column
-    column_label = ""
+    dividend = col
+    col_label = ""
     while dividend:
-        (dividend, mod) = divmod(dividend, 26)
+        dividend, mod = divmod(dividend, 26)
         if mod == 0:
             mod = 26
             dividend -= 1
-        column_label = chr(mod + MAGIC_NUMBER) + column_label
+        col_label = chr(mod + MAGIC_NUMBER) + col_label
 
-    label = "{}{}".format(column_label, row)
+    return f"{col_label}{row}"
 
-    return label
+def sanitize_alias(text):
+    if not text:
+        return None
 
-def textToAlias(text:str):
-    # support for custom aliases between parentheses
-    match = CUSTOM_ALIAS_RE.match(text)
-    if match:
-        return match.group(1)
+    text = text.strip()
+    text = text.replace(" ", "_").replace(".", "_")
+    text = re.sub(r"[^A-Za-z0-9_]", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
 
-    for character in REPLACEMENTS:
-        text = text.replace(character,REPLACEMENTS.get(character))
+    if not text:
+        return None
+
+    if not text[0].isalpha():
+        text = "a_" + text
+
+    if not VALID_ALIAS_RE.match(text):
+        return None
+
     return text
 
 def main():
-    spreadsheets = getSpreadsheets()
-    if not spreadsheets:
-        QtGui.QMessageBox.critical(None, "Error",
-            "No spreadsheet selected.\nPlease select a spreadsheet in the tree view.")
+    sheets = getSpreadsheets()
+    if not sheets:
+        QtGui.QMessageBox.critical(
+            None, "Error",
+            "No spreadsheet selected.\nSelect a spreadsheet in the tree view."
+        )
         return
-    for spreadsheet in spreadsheets:
-        for selectedCell in spreadsheet.ViewObject.getView().selectedCells():
-            contents = spreadsheet.getContents(selectedCell)
-            if contents:
-                alias = textToAlias(contents)
-                row, column = a1_to_rowcol(selectedCell)
-                nextCell = rowcol_to_a1(row, column + 1)
-                try:
-                    spreadsheet.setAlias(nextCell, alias)
-                except:
-                    QtGui.QMessageBox.critical(None, "Error",
-                        "Unable to set alias <i>" + alias + "</i> at cell " + nextCell +
-                        "<br>in spreadsheet <i>" + spreadsheet.FullName + "</i>." +
-                        "<br><br><b>Remember, aliases cannot begin with a numeral or an " +
-                        "underscore or contain any invalid characters.</b>")
+
+    errors = []
+
+    for sheet in sheets:
+        view = sheet.ViewObject.getView()
+        for cell in view.selectedCells():
+            try:
+                row, col = a1_to_rowcol(cell)
+
+                # NO izquierda si estamos en columna A
+                if col <= 1:
+                    continue
+
+                source = rowcol_to_a1(row, col - 1)
+                target = rowcol_to_a1(row, col)
+
+                alias_raw = sheet.getContents(source)
+                alias = sanitize_alias(alias_raw)
+
+                if not alias:
+                    continue
+
+                sheet.setAlias(target, alias)
+
+            except Exception as e:
+                errors.append(f"{sheet.Name}: {cell} | {e}")
 
     App.ActiveDocument.recompute()
+
+    if errors:
+        QtGui.QMessageBox.critical(None, "Errors", "\n".join(errors))
 
 main()
